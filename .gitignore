@@ -1,0 +1,41 @@
+# Whitelist: only our own code, tools and the converter are tracked. Never game files, decompiled scripts,
+# converted assets, recordings or saves.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE
+!/runtime/
+!/tools/
+!/converter/
+!/.github/
+
+# never, anywhere
+*.webm
+*.mp3
+*.ogg
+*.h264
+*.pmf
+*.m1v
+*.c9t
+*.rpy
+*.rpyc
+*.rpa
+*.ttf
+*.TTF
+*.otf
+*.log
+persist.txt
+saves/
+__pycache__/
+.DS_Store
+
+# tools: the Ren'Py reference-capture helper is dev-only
+/tools/refcap/
+
+# converter build products and downloaded ffmpeg
+/converter/.venv-build/
+/converter/build/
+/converter/dist/
+/converter/bin/
+# vendored unrpyc test cases are not needed
+/converter/third_party/unrpyc/testcases/
