@@ -19,9 +19,9 @@ jobs:
         include:
           - os: windows-latest
             plat: windows-x64
-          - os: macos-14
+          - os: macos-latest
             plat: macos-arm64
-          - os: macos-13
+          - os: macos-15-intel
             plat: macos-x64
     runs-on: ${{ matrix.os }}
     steps:
