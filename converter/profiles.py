@@ -24,7 +24,7 @@ PROFILES = [
         "install": 600_000_000,
         "markers": [b"search_engine_screen", b"jump_start_label"],
         "required": COMMON_REQUIRED + ["gui/ClassOf09logo.png", "gui/menu 2/menu_bg.png", "gui/menu 2/hover_bar.png",
-                                       "HELVETICA_LT_NARROW.ttf"],
+                                       "HELVETICA_LT_NARROW.TTF"],
         "logo": "gui/ClassOf09logo.png",
     },
     {
