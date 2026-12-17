@@ -1157,7 +1157,7 @@ static int scene_load(const char *label) {
        so peak memory is not old scene + new scene */
     while (vt_gets(line, sizeof line, &fp)) {
         int id, flip; char spec[300];
-        if (sscanf(line, "IMG %d %299s %d", &id, spec, &flip) == 3 && strncmp(spec, "SOLID:", 6) && strncmp(spec, "MOVIE:", 6)) {
+        if (sscanf(line, "IMG %d %299s %d", &id, spec, &flip) == 3 && strncmp(spec, "SOLID:", 6) && strncmp(spec, "MOVIE", 5)) {
             char rel[400], ap[512]; asset_rel(rel, sizeof rel, spec); snprintf(ap, sizeof ap, "%s/%s", g_assets, rel);
             for (int i = 0; i < MAXTEX; i++) if (texc[i].tex && !strcmp(texc[i].path, ap)) texc[i].stamp = tex_stamp;
         }
@@ -1177,12 +1177,14 @@ static int scene_load(const char *label) {
             if (!strncmp(spec, "SOLID:", 6)) {
                 unsigned c = 0; sscanf(spec + 7, "%x", &c); im->solid = 1;
                 im->color = (SDL_Color){c >> 16, (c >> 8) & 255, c & 255, 255}; im->w = im->cw = 1920; im->h = im->ch = 1080;
-            } else if (!strncmp(spec, "MOVIE:", 6)) {
+            } else if (!strncmp(spec, "MOVIE:", 6) || !strncmp(spec, "MOVIE1:", 7)) {
                 im->movie = 1; im->w = im->cw = 1920; im->h = im->ch = 1080;
                 if (S.nvid < MAXVID) {
-                    /* Movie displayables loop by default; the ending movies are defined with loop=False */
-                    int loop = strstr(spec + 6, "end.webm") == NULL;
-                    if (video_open(&S.vid[S.nvid], spec + 6, loop) == 0) { S.vid_img[S.nvid] = id; S.nvid++; }
+                    /* Movie displayables loop by default; the first game's ending movies are defined with loop=False,
+                       and MOVIE1: (the Re-Up's renpy.movie_cutscene endings) plays once */
+                    const char *mv = strchr(spec, ':') + 1;
+                    int loop = spec[5] != '1' && strstr(mv, "end.webm") == NULL;
+                    if (video_open(&S.vid[S.nvid], mv, loop) == 0) { S.vid_img[S.nvid] = id; S.nvid++; }
                 }
             } else {
                 char rel[400]; asset_rel(rel, sizeof rel, spec);
@@ -1742,7 +1744,7 @@ static void preload_scene(const char *label) {
     while (vt_gets(line, sizeof line, &fp)) {
         int id, flip; char spec[300];
         if (strncmp(line, "IMG ", 4) || sscanf(line, "IMG %d %299s %d", &id, spec, &flip) != 3) continue;
-        if (!strncmp(spec, "SOLID:", 6) || !strncmp(spec, "MOVIE:", 6)) continue;
+        if (!strncmp(spec, "SOLID:", 6) || !strncmp(spec, "MOVIE", 5)) continue;
         char ap[512]; asset_path(ap, sizeof ap, spec);
         int cached = 0;
         for (int i = 0; i < MAXTEX && !cached; i++) if (texc[i].tex && !strcmp(texc[i].path, ap)) cached = 1;
@@ -1851,7 +1853,8 @@ static void draw_say(const Sub *cur) {
     Gui *tb = gui_get("textbox");
     static const float ba[3] = {1.f, .75f, .5f};
     gui_draw("textbox", 0, (float)(270 - tb->h - tb->y), ba[box_alpha]);
-    if (cur->who[0]) text_draw(&f_name, NAME_X, Y_OFF + NAME_Y, cur->who, NULL, C_NAME, 255);
+    /* the Re-Up's gui.name_xpos/ypos are 310, 80 against the first game's 360, 70 */
+    if (cur->who[0]) text_draw(&f_name, NAME_X - (reup ? 13 : 0), Y_OFF + NAME_Y + (reup ? 2 : 0), cur->who, NULL, C_NAME, 255);
     /* Small keeps the original layout; Medium/Large use more of the notebook's width (it runs to x ~440) and
        center their (at most 3, measured over every line in the game) lines in the 57 px box */
     static const int dw[3] = {DLG_W, 350, 350}, dp[3] = {DLG_PITCH, 17, 18};
@@ -2176,10 +2179,10 @@ static void pause_frame(void) {
     float t = scene_t();
     draw_scene(t);
     gui_draw("nvl", 0, 0, 1);
-    /* transform_logo: xalign 1.2 -> 0.88 easein 1 s, alpha 0 -> 1, yalign .2, 580x395 */
+    /* transform_logo: xalign 1.2 -> 0.88 easein 1 s, alpha 0 -> 1, yalign .2, 580x395 (the Re-Up: 700x395) */
     float f = (float)st_time(); if (f > 1) f = 1;
     float e = 1 - (1 - f) * (1 - f) * (1 - f);
-    float lw = 145, lh = 99, xa = 1.2f + (0.88f - 1.2f) * e;
+    float lw = reup ? 175 : 145, lh = 99, xa = 1.2f + (0.88f - 1.2f) * e;
     SDL_FRect d = {(480 - lw) * xa, (270 - lh) * 0.2f + Y_OFF, lw, lh};
     Gui *g = gui_get("logo");
     if (g->te) { SDL_SetTextureAlphaMod(g->te->tex, (Uint8)(e * 255)); SDL_RenderCopyF(ren, g->te->tex, NULL, &d); }
@@ -2705,7 +2708,7 @@ static void game_txt_load(void) {
         if (!ok) continue;
         if (!strncmp(line, "profile ", 8)) snprintf(g_profile, sizeof g_profile, "%s", line + 8);
         else if (!strncmp(line, "id ", 3)) { /* a save data folder name: A-Z 0-9 only */
-            int good = line[3] != 0 && strlen(line + 3) < 10;
+            int good = line[3] != 0 && strlen(line + 3) <= 12; /* SceUtilitySavedataParam.gameName is char[13] */
             for (const char *c = line + 3; *c; c++) good &= isupper((unsigned char)*c) || isdigit((unsigned char)*c);
             if (good) snprintf(g_game_id, sizeof g_game_id, "%s", line + 3);
         } else if (!strncmp(line, "title ", 6)) snprintf(g_title, sizeof g_title, "%s", line + 6);

@@ -6,6 +6,7 @@ users rename install folders, and both games ship as "game/".
 """
 import struct
 import zlib
+import re
 from pathlib import Path
 
 # Each profile:
@@ -90,5 +91,7 @@ def write_sfo(path, title):
 
 # ---------------------------------------------------------------- game.txt (read by the player at startup)
 def write_game_txt(path, prof):
+    # the player takes the id as the save data gameName (char[13]): A-Z 0-9, at most 12, or it falls back to CLASSOF09
+    assert re.fullmatch(r"[A-Z0-9]{1,12}", prof["id"]), prof["id"]
     Path(path).write_text(f"profile {prof['key']}\nid {prof['id']}\ntitle {prof['short']}\n", encoding="utf-8",
                           newline="\n")
