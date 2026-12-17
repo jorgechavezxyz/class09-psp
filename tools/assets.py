@@ -38,9 +38,13 @@ def _run(*a, **k):
 PROGRESS = None  # converter app: callable(done, total, message)
 
 
-def configure(game, out, tl, ffmpeg="ffmpeg", ffprobe="ffprobe", progress=None, screens=None):
+PROFILE = "c09"  # converter/profiles.py key: which game's menus and extras to convert
+
+
+def configure(game, out, tl, ffmpeg="ffmpeg", ffprobe="ffprobe", progress=None, screens=None, profile="c09"):
     """Point the converter at a game folder, timelines and an output folder (converter app)."""
-    global GAME, OUT, TL, FFMPEG, FFPROBE, PROGRESS, SCREENS
+    global GAME, OUT, TL, FFMPEG, FFPROBE, PROGRESS, SCREENS, PROFILE
+    PROFILE = profile
     if screens:
         SCREENS = Path(screens)
     GAME, OUT, TL = Path(game), Path(out), Path(tl)

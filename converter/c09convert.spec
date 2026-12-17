@@ -22,7 +22,7 @@ if len(binaries) != 2:
     raise SystemExit(f"ffmpeg and ffprobe are missing from {ffdir}")
 
 sys.path[:0] = [str(ROOT / "tools"), str(HERE / "third_party" / "unrpyc")]
-hidden = ["assets", "extract", "fontbake", "pmfmux", "pack", "unrpyc", "deobfuscate", "lz4.frame", "numpy"]
+hidden = ["assets", "extract", "fontbake", "pmfmux", "pack", "profiles", "unrpyc", "deobfuscate", "lz4.frame", "numpy"]
 hidden += collect_submodules("decompiler")
 
 a = Analysis(

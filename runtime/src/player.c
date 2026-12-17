@@ -68,6 +68,10 @@ PSP_HEAP_SIZE_KB(-1024); /* all free RAM minus 1 MB for the system */
 #define TEX_BUDGET (2 * 1024 * 1024) /* cached scene textures kept beyond the current scene's own */
 
 static char g_assets[512];
+/* which game this is: game.txt next to the EBOOT (converter/profiles.py write_game_txt). The defaults are the first
+ * game's, so an install made by converter 1.x (no game.txt) behaves exactly as before. */
+static char g_profile[16] = "c09", g_game_id[16] = "CLASSOF09", g_title[64] = "Class of '09";
+static int reup; /* profile "reup": Class of '09: The Re-Up */
 static FILE *g_log;
 #ifdef __PSP__
 /* device the game runs from: "ms0:" on a memory stick, "ef0:" on a PSP Go's internal storage. Syncing "ms0:"
@@ -1329,8 +1333,9 @@ static void videos_update(float t) {
 }
 
 /* ================================================================ persistence (endings, settings, saves) */
-#define NEND 15
-static char seen_endings[NEND][16]; static int nseen; /* in order reached (tracker lists newest first) */
+#define NEND_MAX 32 /* array size; the game's own count is nend_total (endings.txt: 15 in Class of '09, 7 in the Re-Up) */
+static char seen_endings[NEND_MAX][16]; static int nseen; /* in order reached (tracker lists newest first) */
+static int nend_total = 15;
 static int seen_tip, new_ending;
 
 static int sd_dirty; /* a save file changed since the last copy to system save data (see sd_pump) */
@@ -1424,7 +1429,7 @@ static void persist_load(void) {
         else if (sscanf(line, "box %d", &a) == 1 && a >= 0 && a <= 2) box_alpha = a;
         else if (sscanf(line, "mark %d", &a) == 1 && a >= 0 && a <= 1) mark_seen = a;
         else if (sscanf(line, "new %d", &a) == 1) new_ending = a != 0;
-        else if (sscanf(line, "end %15s", e) == 1 && nseen < NEND) {
+        else if (sscanf(line, "end %15s", e) == 1 && nseen < NEND_MAX) {
             int dup = 0; for (int i = 0; i < nseen; i++) dup |= !strcmp(seen_endings[i], e);
             if (!dup) snprintf(seen_endings[nseen++], 16, "%s", e);
         }
@@ -1433,7 +1438,7 @@ static void persist_load(void) {
 }
 static void ending_reached(const char *id) {
     for (int i = 0; i < nseen; i++) if (!strcmp(seen_endings[i], id)) return;
-    if (nseen < NEND) snprintf(seen_endings[nseen++], 16, "%s", id);
+    if (nseen < NEND_MAX) snprintf(seen_endings[nseen++], 16, "%s", id);
     new_ending = 1;
     persist_save();
 }
@@ -1543,17 +1548,18 @@ static int sd_start(int mode, int size) {
     sceUtilityGetSystemParamInt(PSP_SYSTEMPARAM_ID_INT_UNKNOWN, &sd_p.base.buttonSwap);
     sd_p.base.graphicsThread = 0x11; sd_p.base.accessThread = 0x13; sd_p.base.fontThread = 0x12; sd_p.base.soundThread = 0x10;
     sd_p.mode = mode; sd_p.overwrite = 1; sd_p.focus = PSP_UTILITY_SAVEDATA_FOCUS_LATEST;
-    strcpy(sd_p.gameName, "CLASSOF09"); strcpy(sd_p.saveName, "DATA"); strcpy(sd_p.fileName, "DATA.BIN");
+    snprintf(sd_p.gameName, sizeof sd_p.gameName, "%s", g_game_id); /* PSP/SAVEDATA/<id>DATA: one entry per game */
+    strcpy(sd_p.saveName, "DATA"); strcpy(sd_p.fileName, "DATA.BIN");
     sd_p.dataBuf = sd_buf; sd_p.dataBufSize = SD_MAX; sd_p.dataSize = (SceSize)size;
     /* the 1536-byte (firmware 2.00+) layout: secureVersion 0, 2 and 3 need a key, and without one the utility
      * fails with 0x80110388 (SAVE_PARAM). 1 = no key: the save is stored unencrypted. */
     sd_p.secureVersion = 1;
     if (mode == PSP_UTILITY_SAVEDATA_AUTOSAVE) {
-        snprintf(sd_p.sfoParam.title, sizeof sd_p.sfoParam.title, "Class of '09");
+        snprintf(sd_p.sfoParam.title, sizeof sd_p.sfoParam.title, "%s", g_title);
         snprintf(sd_p.sfoParam.savedataTitle, sizeof sd_p.sfoParam.savedataTitle, "Progress and settings");
         char when[40] = "";
         if (slots[0].used) { time_t w = (time_t)slots[0].when; struct tm *tm = localtime(&w); if (tm) strftime(when, sizeof when, "%b %d %Y, %H:%M", tm); }
-        snprintf(sd_p.sfoParam.detail, sizeof sd_p.sfoParam.detail, "Endings found: %d of %d\n%s%s%s", nseen, NEND,
+        snprintf(sd_p.sfoParam.detail, sizeof sd_p.sfoParam.detail, "Endings found: %d of %d\n%s%s%s", nseen, nend_total,
                  slots[0].used ? "Last played: " : "", when, slots[0].used ? "" : "No game in progress");
         sd_p.sfoParam.parentalLevel = 1;
         if (sd_icon) { sd_p.icon0FileData.buf = sd_icon; sd_p.icon0FileData.bufSize = sd_p.icon0FileData.size = (SceSize)sd_icon_n; }
@@ -2329,12 +2335,12 @@ prompts:
 
 /* ---------------------------------------------------------------- ending tracker (the phone) */
 typedef struct { char id[8], from[32], preview[64]; char *text; } EndingInfo;
-static EndingInfo endinfo[NEND]; static int nendinfo;
+static EndingInfo endinfo[NEND_MAX]; static int nendinfo;
 static void endings_load(void) {
     char p[512]; snprintf(p, sizeof p, "%s/endings.txt", g_assets);
     FILE *f = fopen(p, "r"); if (!f) return;
     static char line[4096];
-    while (nendinfo < NEND && fgets(line, sizeof line, f)) {
+    while (nendinfo < NEND_MAX && fgets(line, sizeof line, f)) {
         line[strcspn(line, "\r\n")] = 0;
         if (strncmp(line, "E ", 2)) continue;
         char *a = line + 2, *b = strchr(a, '\t'); if (!b) continue; *b++ = 0;
@@ -2346,6 +2352,7 @@ static void endings_load(void) {
         for (char *x = e->text; (x = strstr(x, "\\n")); ) { *x = '\n'; memmove(x + 1, x + 2, strlen(x + 2) + 1); }
     }
     fclose(f);
+    if (nendinfo > 0) nend_total = nendinfo; /* the tracker's "n/15" or "n/7" */
 }
 static const EndingInfo *ending_info(const char *id) { for (int i = 0; i < nendinfo; i++) if (!strcmp(endinfo[i].id, id)) return &endinfo[i]; return NULL; }
 
@@ -2355,16 +2362,16 @@ static void tracker_frame(void) {
     gui_draw("et_pda", 0, 0, 1);
     gui_draw("et_base", 0, 0, 1);
     SDL_Color hdr = {255, 255, 255, 255}, out = {0x23, 0x70, 0xbe, 255};
-    char cnt[16]; snprintf(cnt, sizeof cnt, "%d/15", nseen);
+    char cnt[16]; snprintf(cnt, sizeof cnt, "%d/%d", nseen, nend_total);
     for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) if (dx || dy) text_draw(&f_joy, 101 + dx, Y_OFF + 32 + dy, cnt, NULL, out, 255);
     text_draw(&f_joy, 101, Y_OFF + 32, cnt, NULL, hdr, 255);
-    const char *secret = nseen == NEND ? "1/1" : "0/1";
+    const char *secret = nseen >= nend_total ? "1/1" : "0/1";
     for (int dx = -1; dx <= 1; dx++) for (int dy = -1; dy <= 1; dy++) if (dx || dy) text_draw(&f_joy, 172 + dx, Y_OFF + 32 + dy, secret, NULL, out, 255);
     text_draw(&f_joy, 172, Y_OFF + 32, secret, NULL, hdr, 255);
     time_t now = time(NULL); char clk[16] = ""; struct tm *ltm = localtime(&now); if (ltm) strftime(clk, sizeof clk, "%I:%M %p", ltm);
     text_draw(&f_joy, 310, Y_OFF + 15, clk, NULL, (SDL_Color){0, 0, 0xcc, 255}, 255);
 
-    int nrows = nseen + (nseen == NEND ? 1 : 0);
+    int nrows = nseen + (nseen >= nend_total ? 1 : 0);
     if (tracker_open_msg < 0) {
         if (nrows && !tracker_popup && pressed[B_UP]) { sub_sel = (sub_sel + nrows - 1) % nrows; sfx("Phone_button"); }
         if (nrows && !tracker_popup && pressed[B_DOWN]) { sub_sel = (sub_sel + 1) % nrows; sfx("Phone_button"); }
@@ -2375,8 +2382,8 @@ static void tracker_frame(void) {
             int on = r == sub_sel;
             if (on) gui_draw("et_highlight", 65, (float)(y - Y_OFF), 1);
             SDL_Color c = on ? C_WHITE : C_BLACK;
-            if (nseen == NEND && r == 0) { text_draw(&f_text, 71, y + 3, "UNKNOWN          VIDEO MESSAGE", NULL, c, 255); continue; }
-            int idx = nseen - 1 - (r - (nseen == NEND ? 1 : 0));
+            if (nseen >= nend_total && r == 0) { text_draw(&f_text, 71, y + 3, "UNKNOWN          VIDEO MESSAGE", NULL, c, 255); continue; }
+            int idx = nseen - 1 - (r - (nseen >= nend_total ? 1 : 0));
             const EndingInfo *ei = ending_info(seen_endings[idx]);
             if (!ei) continue;
             text_draw(&f_text, 71, y + 3, ei->from, NULL, c, 255);
@@ -2403,9 +2410,9 @@ static void tracker_frame(void) {
         return;
     }
     if (tracker_open_msg >= 0) PROMPTS("dpad_ud", "Scroll", "circle", "Back");
-    else if (nseen < NEND) PROMPTS("select", "Hint", "cross", "Open", "circle", "Back");
+    else if (nseen < nend_total) PROMPTS("select", "Hint", "cross", "Open", "circle", "Back");
     else PROMPTS("cross", "Open", "circle", "Back");
-    if (pressed[B_SELECT] && nseen < NEND) tracker_popup = 1; /* the original shows the tip when hovering "0/1" */
+    if (pressed[B_SELECT] && nseen < nend_total) tracker_popup = 1; /* the original shows the tip when hovering "0/1" */
     if (pressed[B_BACK] || pressed[B_START]) {
         if (tracker_open_msg >= 0) { tracker_open_msg = -1; sfx("Phone_button"); sub_scroll = 0; }
         else { sfx("Phone_close"); set_state(ST_MAIN); sub_sel = 5; }
@@ -2413,8 +2420,8 @@ static void tracker_frame(void) {
     }
     if (pressed[B_OK] && tracker_open_msg < 0 && nrows) {
         sfx("Phone_button");
-        if (nseen == NEND && sub_sel == 0) { snd_stop(S_BGM, 1.5f); release_menu_gui(); set_state(ST_GAME); start_scene_at("scene_0999", 0); return; }
-        tracker_open_msg = nseen - 1 - (sub_sel - (nseen == NEND ? 1 : 0));
+        if (nseen >= nend_total && sub_sel == 0) { snd_stop(S_BGM, 1.5f); release_menu_gui(); set_state(ST_GAME); start_scene_at("scene_0999", 0); return; }
+        tracker_open_msg = nseen - 1 - (sub_sel - (nseen >= nend_total ? 1 : 0));
         sub_scroll = 0;
     }
 }
@@ -2589,6 +2596,25 @@ static void take_shot(const char *name) {
 }
 
 /* ================================================================ main */
+static void game_txt_load(void) {
+    char p[600]; snprintf(p, sizeof p, "%s/game.txt", g_assets);
+    FILE *f = fopen(p, "r"); if (!f) return;
+    char line[128];
+    while (fgets(line, sizeof line, f)) {
+        line[strcspn(line, "\r\n")] = 0;
+        int ok = 1; for (const char *c = line; *c; c++) ok &= (unsigned char)*c >= 32; /* text only */
+        if (!ok) continue;
+        if (!strncmp(line, "profile ", 8)) snprintf(g_profile, sizeof g_profile, "%s", line + 8);
+        else if (!strncmp(line, "id ", 3)) { /* a save data folder name: A-Z 0-9 only */
+            int good = line[3] != 0 && strlen(line + 3) < 10;
+            for (const char *c = line + 3; *c; c++) good &= isupper((unsigned char)*c) || isdigit((unsigned char)*c);
+            if (good) snprintf(g_game_id, sizeof g_game_id, "%s", line + 3);
+        } else if (!strncmp(line, "title ", 6)) snprintf(g_title, sizeof g_title, "%s", line + 6);
+    }
+    fclose(f);
+    reup = !strcmp(g_profile, "reup");
+}
+
 int main(int argc, char **argv) {
     const char *label = NULL, *shots = NULL;
     int scenetest = 0, jumptest = 0;
@@ -2619,13 +2645,15 @@ int main(int argc, char **argv) {
         else label = argv[i];
     }
 #endif
+    game_txt_load();
+    logf_("game: %s (%s, save data %sDATA)\n", g_title, g_profile, g_game_id);
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) < 0) die("SDL_Init: %s\n", SDL_GetError());
     mpg123_init();
     int scale = 1;
 #ifndef __PSP__
     scale = (shots || scenetest) ? 1 : 2;
 #endif
-    SDL_Window *win = SDL_CreateWindow("Class of '09", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W * scale, SCREEN_H * scale,
+    SDL_Window *win = SDL_CreateWindow(g_title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W * scale, SCREEN_H * scale,
                                        (shots || scenetest) ? SDL_WINDOW_HIDDEN : 0);
     ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | ((shots || scenetest) ? 0 : SDL_RENDERER_PRESENTVSYNC));
     SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
