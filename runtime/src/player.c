@@ -717,11 +717,12 @@ static const Crop *crop_find(const char *rel) { for (int i = 0; i < ncrops; i++)
 
 /* GUI images: cropped overlays with screen offsets (gui/gui.txt); loaded on demand, freed per screen */
 typedef struct { char name[32]; int x, y, w, h; TexEnt *te; } Gui;
-static Gui gui[48]; static int ngui;
+#define MAXGUI 96
+static Gui gui[MAXGUI]; static int ngui;
 static void gui_manifest(void) {
     char p[512]; snprintf(p, sizeof p, "%s/gui/gui.txt", g_assets);
     FILE *f = fopen(p, "r"); if (!f) die("gui.txt missing\n");
-    while (ngui < 48 && fscanf(f, "%31s %d %d %d %d", gui[ngui].name, &gui[ngui].x, &gui[ngui].y, &gui[ngui].w, &gui[ngui].h) == 5) ngui++;
+    while (ngui < MAXGUI && fscanf(f, "%31s %d %d %d %d", gui[ngui].name, &gui[ngui].x, &gui[ngui].y, &gui[ngui].w, &gui[ngui].h) == 5) ngui++;
     fclose(f);
 }
 static Gui *gui_get(const char *name) {
@@ -1097,8 +1098,8 @@ static void video_draw_full(Video *vd, float a) {
 }
 
 /* ================================================================ timeline */
-enum { P_XPOS, P_XANCHOR, P_YPOS, P_YANCHOR, P_ZOOM, P_XZOOM, P_ALPHA, P_ROTATE, NPROP };
-static const char *PROPN[NPROP] = {"xpos", "xanchor", "ypos", "yanchor", "zoom", "xzoom", "alpha", "rotate"};
+enum { P_XPOS, P_XANCHOR, P_YPOS, P_YANCHOR, P_ZOOM, P_XZOOM, P_ALPHA, P_ROTATE, P_YZOOM, NPROP };
+static const char *PROPN[NPROP] = {"xpos", "xanchor", "ypos", "yanchor", "zoom", "xzoom", "alpha", "rotate", "yzoom"};
 
 typedef struct { float t, v; char interp; } Key;
 typedef struct { int img, layer, z; float t_show, t_hide; Key *k[NPROP]; int nk[NPROP]; } Obj;
@@ -1107,7 +1108,7 @@ typedef struct {
     float cx, cy, cw, ch;            /* visible box, virtual px */
     int flip, solid, movie; SDL_Color color;
 } Img;
-typedef struct { float t0, t1; char who[48]; char *text; } Sub;
+typedef struct { float t0, t1; char who[48]; char *text; int cs; } Sub; /* cs: a SUBC line (Re-Up csbox caption) */
 typedef struct { float t; int play; char file[160]; float fade; int done; } Amb;
 #define MAXIMG 96
 #define MAXVID 2
@@ -1211,10 +1212,11 @@ static int scene_load(const char *label) {
                 o->k[pi] = realloc(o->k[pi], (o->nk[pi] + 1) * sizeof(Key));
                 o->k[pi][o->nk[pi]++] = k;
             }
-        } else if (!strcmp(kw, "SUB")) {
+        } else if (!strcmp(kw, "SUB") || !strcmp(kw, "SUBC")) {
             if (S.nsub >= cap_sub) { cap_sub = cap_sub ? cap_sub * 2 : 32; S.sub = realloc(S.sub, cap_sub * sizeof(Sub)); }
             Sub *s = &S.sub[S.nsub];
-            if (sscanf(line, "SUB %f %f %47s", &s->t0, &s->t1, s->who) != 3) { bad++; continue; }
+            if (sscanf(line + strlen(kw), " %f %f %47s", &s->t0, &s->t1, s->who) != 3) { bad++; continue; }
+            s->cs = kw[3] == 'C';
             S.nsub++;
             if (!strcmp(s->who, "-")) s->who[0] = 0;
             for (char *c = s->who; *c; c++) if (*c == '_') *c = ' ';
@@ -1247,7 +1249,7 @@ static int scene_load(const char *label) {
 
 static float prop_at(const Obj *o, int p, float t) {
     const Key *k = o->k[p]; int n = o->nk[p];
-    if (!n) return (p == P_ZOOM || p == P_XZOOM || p == P_ALPHA) ? 1.0f : 0.0f;
+    if (!n) return (p == P_ZOOM || p == P_XZOOM || p == P_YZOOM || p == P_ALPHA) ? 1.0f : 0.0f;
     float v = k[0].v;
     for (int i = 0; i < n; i++) {
         if (k[i].t <= t) { v = k[i].v; continue; }
@@ -1268,7 +1270,7 @@ static void draw_obj(const Obj *o, float t) {
     if (a <= 0.003f) return;
     if (a > 1) a = 1;
     float zoom = prop_at(o, P_ZOOM, t), xz = prop_at(o, P_XZOOM, t);
-    float sx = zoom * fabsf(xz), sy = zoom;
+    float sx = zoom * fabsf(xz), sy = zoom * fabsf(prop_at(o, P_YZOOM, t));
     float W = im->w * sx, H = im->h * sy;
     float x = prop_at(o, P_XPOS, t) * 1920 - prop_at(o, P_XANCHOR, t) * W;
     float y = prop_at(o, P_YPOS, t) * 1080 - prop_at(o, P_YANCHOR, t) * H;
@@ -1382,6 +1384,7 @@ static FILE *safe_open(const char *path) {
 static int box_alpha = 0; /* Options > Text Box: 0 solid, 1 75%, 2 50% */
 static int mark_seen = 1; /* Options > Seen Choices: 1 dims options whose scene was already played, 0 the original look */
 static int text_size = 1; /* Options > Text Size: 0 Small (the original layout), 1 Medium, 2 Large */
+static int start_alt; /* NEXT alt A,B (the Re-Up's opening): 0 = B next, 1 = A next (persistent.start_label_jump) */
 #define NSEEN_BITS 1024
 static unsigned char seen_scene[NSEEN_BITS / 8];
 static int scene_num(const char *label) { int n; return sscanf(label, "scene_%d", &n) == 1 && n >= 0 && n < NSEEN_BITS ? n : -1; }
@@ -1407,6 +1410,7 @@ static int save_file(const char *path, const char *data, int len) {
 static void persist_save(void) {
     char b[1024]; int n;
     n = snprintf(b, sizeof b, "stamp %ld\nvol %d %d\ntip %d\nnew %d\ntsize %d\nbox %d\nmark %d\n", (long)time(NULL), (int)(vol_scene * 100 + .5f), (int)(vol_ui * 100 + .5f), seen_tip, new_ending, text_size, box_alpha, mark_seen);
+    if (reup) n += snprintf(b + n, sizeof b - n, "startalt %d\n", start_alt);
     for (int i = 0; i < nseen; i++) n += snprintf(b + n, sizeof b - n, "end %s\n", seen_endings[i]); /* 15 x 20 bytes at most */
     n += snprintf(b + n, sizeof b - n, "seen ");
     for (int i = 0; i < NSEEN_BITS / 8; i++) n += snprintf(b + n, sizeof b - n, "%02x", seen_scene[i]);
@@ -1429,6 +1433,7 @@ static void persist_load(void) {
         else if (sscanf(line, "box %d", &a) == 1 && a >= 0 && a <= 2) box_alpha = a;
         else if (sscanf(line, "mark %d", &a) == 1 && a >= 0 && a <= 1) mark_seen = a;
         else if (sscanf(line, "new %d", &a) == 1) new_ending = a != 0;
+        else if (sscanf(line, "startalt %d", &a) == 1) start_alt = a != 0;
         else if (sscanf(line, "end %15s", e) == 1 && nseen < NEND_MAX) {
             int dup = 0; for (int i = 0; i < nseen; i++) dup |= !strcmp(seen_endings[i], e);
             if (!dup) snprintf(seen_endings[nseen++], 16, "%s", e);
@@ -1657,7 +1662,7 @@ static void sd_restore(void) {}
 #endif
 
 /* ================================================================ fonts / shared UI */
-static Font f_dlg_s[3], f_name, f_choice_s[3], f_ui, f_small, f_text, f_joy;
+static Font f_dlg_s[3], f_name, f_choice_s[3], f_ui, f_small, f_text, f_joy, f_cs_s[3];
 #define f_dlg (f_dlg_s[text_size])
 #define f_choice (f_choice_s[text_size])
 #define CHOICE_PITCH (17 + text_size)
@@ -1679,6 +1684,7 @@ typedef struct { char text[160]; char target[64]; } Opt;
 static Opt opts[8]; static int nopts, sel;
 static int menu_open;
 static double menu_t0;
+static int laptop_open; /* menu_open as the Re-Up's laptop (NEXT screen search_engine_screen,<target>): one option */
 
 static void menu_load(const char *mid) {
     char p[512]; snprintf(p, sizeof p, "%s/tl/menus.txt", g_assets);
@@ -1712,6 +1718,17 @@ static double vo_pos_at(float t, int *seek_idx) {
 }
 
 static int end_seen_before; /* the ending now playing was reached before: X skips it */
+/* the scene a NEXT jump/alt goes to; `take` (leaving the scene for real) moves an alt to its other target */
+static void next_target(char *out, size_t n, int take) {
+    snprintf(out, n, "%s", S.next);
+    if (strcmp(S.next_kind, "alt")) return;
+    char *comma = strchr(out, ',');
+    if (!comma) return;
+    *comma = 0;
+    if (!start_alt) memmove(out, comma + 1, strlen(comma + 1) + 1);
+    if (take) { start_alt = !start_alt; persist_save(); }
+}
+static int next_is_jump(void) { return !strcmp(S.next_kind, "jump") || !strcmp(S.next_kind, "alt"); }
 /* queue the images of scene `label` that are not in the texture cache yet */
 static void preload_scene(const char *label) {
 #ifdef __PSP__
@@ -1765,7 +1782,7 @@ static void start_scene_at(const char *label_in, float t0) {
     int last = -1;
     for (int i = 0; i < S.namb; i++) if (S.amb[i].t <= t0 + 1e-4f) { S.amb[i].done = 1; last = i; }
     if (last >= 0) { if (S.amb[last].play) snd_play(S_AMB, S.amb[last].file, 1, t0 > 0 ? 0.5f : S.amb[last].fade); else snd_stop(S_AMB, 0); }
-    menu_open = 0;
+    menu_open = laptop_open = 0;
     clock_run = 1;
 }
 
@@ -1817,7 +1834,20 @@ static void backlog_add(const Sub *s) {
     snprintf(blog[blog_head].text, sizeof blog[0].text, "%s", s->text);
     blog_head = (blog_head + 1) % NLOG; if (blog_n < NLOG) blog_n++;
 }
+/* the Re-Up's `csbox` lines: no text box or name, yellow text with a black outline, left edge at x 550 of 1920 and
+   top at y 907 (the say window's dialogue position plus the screen's xoffset 230 / yoffset 50) */
+static void draw_cs(const Sub *cur) {
+    const Font *f = &f_cs_s[text_size];
+    static const int cw[3] = {250, 320, 330}, cp[3] = {13, 14, 15};
+    int n = text_wrap(f, 0, 0, cw[text_size], cp[text_size], cur->text, C_BLACK, 0, 0, 0);
+    int y = Y_OFF + 227, x = 137;
+    if (y + n * cp[text_size] > Y_OFF + 268) y = Y_OFF + 268 - n * cp[text_size];
+    static const signed char o[8][2] = {{-1, -1}, {0, -1}, {1, -1}, {-1, 0}, {1, 0}, {-1, 1}, {0, 1}, {1, 1}};
+    for (int i = 0; i < 8; i++) text_wrap(f, x + o[i][0], y + o[i][1], cw[text_size], cp[text_size], cur->text, C_BLACK, 1, 0, 0);
+    text_wrap(f, x, y, cw[text_size], cp[text_size], cur->text, (SDL_Color){0xf7, 0xdd, 0x74, 255}, 1, 0, 0);
+}
 static void draw_say(const Sub *cur) {
+    if (cur->cs) { draw_cs(cur); return; }
     Gui *tb = gui_get("textbox");
     static const float ba[3] = {1.f, .75f, .5f};
     gui_draw("textbox", 0, (float)(270 - tb->h - tb->y), ba[box_alpha]);
@@ -1876,6 +1906,19 @@ static void draw_choice(void) {
     }
 }
 
+/* search_engine_screen: the laptop over the scene, its one search result lit as if the pointer were on it (the
+   original lights it on hover, with the rollover sound) */
+static void draw_laptop(void) {
+    gui_draw("laptop_shell", 0, 0, 1);
+    gui_draw("laptop_screen", 0, 0, 1);
+    static double lit_at; static int lit;
+    double since = now_s() - menu_t0;
+    if (since < 0.05) lit = 0;
+    if (since > 0.4 && !lit) { lit = 1; lit_at = now_s(); sfx("MainMenuRollover"); }
+    if (lit) gui_draw("laptop_hover", 0, 0, now_s() - lit_at < 0.15 ? (float)((now_s() - lit_at) / 0.15) : 1);
+    gui_draw("laptop_overlay", 0, 0, 1);
+}
+
 static void draw_scene(float t) { /* the frame is cleared by the caller (main loop, shots) */
     draw_layer(0, t);
     /* Ren'Py re-shows the say and choice screens on the screens layer at every line, after any image the script put
@@ -1883,7 +1926,8 @@ static void draw_scene(float t) { /* the frame is cleared by the caller (main lo
     draw_layer(1, t);
     const Sub *cur = sub_at(t);
     if (cur) draw_say(cur);
-    if (menu_open && nopts) draw_choice();
+    if (menu_open && laptop_open) draw_laptop();
+    else if (menu_open && nopts) draw_choice();
 }
 
 /* ================================================================ app states */
@@ -1896,13 +1940,18 @@ static Video splash;
 static int pause_return_state;
 static int nm_pending;
 
-static void set_state(int s) { prev_state = state; state = s; state_t0 = now_s(); sub_sel = 0; sub_scroll = 0; }
+static void mm_video_close(void);
+static void set_state(int s) {
+    if (state == ST_MAIN && s != ST_MAIN) mm_video_close(); /* frees the decoder and its textures for the next screen */
+    prev_state = state; state = s; state_t0 = now_s(); sub_sel = 0; sub_scroll = 0;
+}
 static double st_time(void) { return now_s() - state_t0; }
 
 static void release_menu_gui(void) {
     const char *names[] = {"main_menu", "logo", "nvl", "text_access", "et_pda", "et_base", "et_overlay", "et_faceplate", "et_highlight",
                            "et_back", "et_scroll", "et_bubble", "game_menu", "about_feather", "newgame", "newgame_selected", "continue",
-                           "continue_selected", "options", "options_selected", "about", "about_selected", "exit", "exit_selected"};
+                           "continue_selected", "options", "options_selected", "about", "about_selected", "exit", "exit_selected",
+                           "hover_bar"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) gui_release(names[i]);
 }
 
@@ -1988,9 +2037,10 @@ static void prompts(int n, const char *const *pairs) {
 /* ---------------------------------------------------------------- game state */
 static void game_frame(void) {
     float t = scene_t();
-    if (!strcmp(S.label, "start") && pressed[B_OK]) { /* the opening's Skip button */
+    if (!strcmp(S.label, "start") && pressed[B_OK] && next_is_jump()) { /* the opening's Skip button */
         snd_stop(S_MOV, 0);
-        start_scene_at("scene_0002", 0); return;
+        char target[64]; next_target(target, sizeof target, 1);
+        start_scene_at(target, 0); return;
     }
     if (end_seen_before && !strncmp(S.label, "end_", 4) && pressed[B_OK] && t < S.length) {
         for (int i = 0; i < S.nvid; i++) S.vid[i].ended = 1; /* never decode forward to the new time */
@@ -2039,15 +2089,27 @@ static void game_frame(void) {
     }
     { /* preload what comes next: the jump target in the scene's last 10 s, every option once the phone is up */
         static int pf_stamp = -1, pf_menu = -1;
-        if (pf_stamp != tex_stamp && !strcmp(S.next_kind, "jump") && t > S.length - 10) { pf_stamp = tex_stamp; preload_scene(S.next); }
+        if (pf_stamp != tex_stamp && next_is_jump() && t > S.length - 10) { char nx[64]; next_target(nx, sizeof nx, 0); pf_stamp = tex_stamp; preload_scene(nx); }
         if (menu_open && pf_menu != tex_stamp) { pf_menu = tex_stamp; for (int i = 0; i < nopts; i++) preload_scene(opts[i].target); }
     }
     scene_events(t);
     if (!menu_open && t >= S.length) scene_mark_seen(S.label);
     if (!menu_open && t >= S.length) {
         if (!strcmp(S.next_kind, "menu")) { menu_load(S.next); menu_open = 1; menu_t0 = now_s(); }
-        else if (!strcmp(S.next_kind, "jump")) {
-            char target[64]; snprintf(target, sizeof target, "%s", S.next); /* S is cleared while loading */
+        else if (!strcmp(S.next_kind, "screen")) {
+            const char *comma = strchr(S.next, ',');
+            nopts = 1; sel = 0; opts[0].text[0] = 0;
+            snprintf(opts[0].target, sizeof opts[0].target, "%s", comma ? comma + 1 : "");
+            if (reup && comma && !strncmp(S.next, "search_engine_screen,", 21)) { menu_open = laptop_open = 1; menu_t0 = now_s(); }
+            else { /* a screen this player does not draw: straight on to where it leads */
+                logf_("screen %.*s not drawn, going on to %s\n", comma ? (int)(comma - S.next) : 0, S.next, opts[0].target);
+                char target[64]; snprintf(target, sizeof target, "%s", opts[0].target);
+                if (!target[0]) { go_main_menu(); return; }
+                start_scene_at(target, 0); if (state == ST_GAME) autosave_now(NULL); return;
+            }
+        }
+        else if (next_is_jump()) {
+            char target[64]; next_target(target, sizeof target, 1); /* own copy: S is cleared while loading */
             start_scene_at(target, 0);
             if (state == ST_GAME) autosave_now(NULL);
             return;
@@ -2057,7 +2119,7 @@ static void game_frame(void) {
     if (menu_open) {
         if (pressed[B_UP]) sel = (sel + nopts - 1) % nopts;
         if (pressed[B_DOWN]) sel = (sel + 1) % nopts;
-        if (pressed[B_OK] && now_s() - menu_t0 > 0.25) {
+        if (pressed[B_OK] && now_s() - menu_t0 > (laptop_open ? 0.45 : 0.25)) {
             sfx("PhoneSelect");
             char target[64]; snprintf(target, sizeof target, "%s", opts[sel].target);
             start_scene_at(target, 0);
@@ -2067,6 +2129,7 @@ static void game_frame(void) {
     }
     draw_scene(t);
     if (!strcmp(S.label, "start") || (end_seen_before && !strncmp(S.label, "end_", 4))) PROMPTS("cross", "Skip");
+    else if (menu_open && laptop_open) PROMPTS("cross", "Click");
     else if (menu_open) PROMPTS("dpad_ud", "Choose", "cross", "Select");
     else if (can_skip && t < 4) { prompts_y = 4; PROMPTS("r", "Hold to skip"); prompts_y = 252; }
 }
@@ -2429,23 +2492,54 @@ static void tracker_frame(void) {
 /* ---------------------------------------------------------------- main menu */
 static const char *MM[] = {"newgame", "continue", "options", "about", "exit"};
 static Video nm_vid;
+/* the Re-Up's title screen: main_menu_bg is a 30 s looping movie (video/bg_living), main_menu.png its first frame */
+static Video mm_vid; static int mm_vid_failed; static double mm_vid_t0;
+static void mm_video_close(void) { if (mm_vid.open) video_close(&mm_vid); }
+static void reup_menu_bg(void) {
+    if (!mm_vid.open && !mm_vid_failed) {
+        if (video_open(&mm_vid, "bg_living.webm", 1) != 0) mm_vid_failed = 1; else mm_vid_t0 = now_s();
+    }
+    if (mm_vid.open) { video_update(&mm_vid, now_s() - mm_vid_t0); if (mm_vid.has_frame) { video_draw_full(&mm_vid, 1); return; } }
+    gui_draw("main_menu", 0, 0, 1);
+}
+/* hovered: the hover bar slides in from the left under the button (from_left: xalign -1 -> x in 0.14 s, back in
+   0.48 s on hide), its _ro image on top; Exit has no bar */
+static void reup_menu_buttons(int selected) {
+    static const float posy[4] = {428, 528, 628, 728}, xa_in[4] = {0.0f, -0.03f, -0.075f, -0.14f};
+    static float xa[4] = {-1, -1, -1, -1}; static double last;
+    double now = now_s(); float dt = last > 0 && now - last < 0.25 ? (float)(now - last) : 0; last = now;
+    for (int i = 0; i < 5; i++) gui_draw(MM[i], 0, 0, 1);
+    Gui *bar = gui_get("hover_bar");
+    for (int i = 0; i < 4; i++) {
+        float target = i == selected ? xa_in[i] : -1.0f, speed = i == selected ? (1 + xa_in[i]) / 0.14f : 1 / 0.48f;
+        if (xa[i] < target) { xa[i] += speed * dt; if (xa[i] > target) xa[i] = target; }
+        else if (xa[i] > target) { xa[i] -= speed * dt; if (xa[i] < target) xa[i] = target; }
+        if (xa[i] > -0.999f && bar->te) {
+            SDL_SetTextureAlphaMod(bar->te->tex, 255);
+            SDL_FRect d = {xa[i] * (480 - bar->w), posy[i] * VS - bar->h / 2.0f + Y_OFF, (float)bar->w, (float)bar->h};
+            SDL_RenderCopyF(ren, bar->te->tex, NULL, &d);
+        }
+    }
+    if (selected >= 0 && selected < 5) { char nm[32]; snprintf(nm, sizeof nm, "%s_selected", MM[selected]); gui_draw(nm, 0, 0, 1); }
+}
 static void main_frame(void) {
     if (nm_pending) { /* "new message" animation, pre-composited over the menu (tools/assets.py conv_newmessage) */
-        if (!nm_vid.open) { if (video_open(&nm_vid, "newmessage.webm", 0) != 0) { nm_pending = 0; return; } state_t0 = now_s(); }
+        if (!nm_vid.open) { mm_video_close(); /* one hardware stream at a time */ if (video_open(&nm_vid, "newmessage.webm", 0) != 0) { nm_pending = 0; return; } state_t0 = now_s(); }
         video_update(&nm_vid, st_time());
         video_draw_full(&nm_vid, 1);
         PROMPTS("cross", "Skip");
         if (nm_vid.ended || pressed[B_OK]) { video_close(&nm_vid); nm_pending = 0; state_t0 = now_s(); pressed[B_OK] = 0; }
         return;
     }
-    gui_draw("main_menu", 0, 0, 1);
+    if (reup) reup_menu_bg(); else gui_draw("main_menu", 0, 0, 1);
     static int ng_confirm; static double ng_opened; /* New Game over a game in progress: ask first */
     if (ng_opened != state_t0) { ng_opened = state_t0; ng_confirm = 0; }
     int has_phone = nseen > 0;
     int n = 5 + has_phone;
     if (!ng_confirm && (pressed[B_UP] || pressed[B_LEFT])) { sub_sel = (sub_sel + n - 1) % n; sfx("MainMenuRollover"); }
     if (!ng_confirm && (pressed[B_DOWN] || pressed[B_RIGHT])) { sub_sel = (sub_sel + 1) % n; sfx("MainMenuRollover"); }
-    for (int i = 0; i < 5; i++) {
+    if (reup) reup_menu_buttons(sub_sel);
+    else for (int i = 0; i < 5; i++) {
         char nm[32]; snprintf(nm, sizeof nm, "%s%s", MM[i], i == sub_sel ? "_selected" : "");
         gui_draw(nm, 0, 0, 1);
     }
@@ -2464,7 +2558,7 @@ static void main_frame(void) {
         if (new_ending && fmod(st_time(), 0.8) < 0.5) fill((int)(d.x + d.w - 8), (int)d.y - 2, 9, 9, 0xff, 0x3b, 0x9a, 255);
     }
     /* main_logo_transform: xalign .7 yalign .3, 696x474 <-> 754x513 (easein .35, linear 1.5, repeat) */
-    {
+    if (!reup) {
         float ph = (float)fmod(st_time(), 1.85), s;
         if (ph < 0.35f) { float f = ph / 0.35f; f = 1 - (1 - f) * (1 - f) * (1 - f); s = 1.2f + 0.1f * f; }
         else s = 1.3f - 0.1f * ((ph - 0.35f) / 1.5f);
@@ -2534,7 +2628,12 @@ static void scene_test(void) {
         VText t; if (vt_open(&t, p)) continue;
         char kind[16], target[64];
         while (vt_gets(line, sizeof line, &t)) if (sscanf(line, "NEXT %15s %63s", kind, target) == 2) {
-            if (!strcmp(kind, "jump")) { int dup = 0; for (int k = 0; k < nl; k++) dup |= !strcmp(labels[k], target); if (!dup && nl < 199) snprintf(labels[nl++], 64, "%s", target); }
+            if (!strcmp(kind, "jump") || !strcmp(kind, "alt") || !strcmp(kind, "screen")) {
+                for (char *tg = strtok(target, ","); tg; tg = strtok(NULL, ",")) {
+                    if (!strcmp(kind, "screen") && tg == target) continue; /* the screen's name */
+                    int dup = 0; for (int k = 0; k < nl; k++) dup |= !strcmp(labels[k], tg); if (!dup && nl < 199) snprintf(labels[nl++], 64, "%s", tg);
+                }
+            }
             else if (!strcmp(kind, "menu") && f) {
                 rewind(f); int in = 0;
                 while (fgets(line, sizeof line, f)) {
@@ -2676,6 +2775,8 @@ int main(int argc, char **argv) {
     font_load(&f_choice_s[0], "choice"); font_load(&f_choice_s[1], "choice_1"); font_load(&f_choice_s[2], "choice_2");
     font_load(&f_name, "name");
     font_load(&f_ui, "ui"); font_load(&f_small, "ui_small"); font_load(&f_text, "texting"); font_load(&f_joy, "joystix");
+    if (reup) { font_load(&f_cs_s[0], "cs"); font_load(&f_cs_s[1], "cs_1"); font_load(&f_cs_s[2], "cs_2"); }
+    else f_cs_s[0] = f_cs_s[1] = f_cs_s[2] = f_dlg_s[0]; /* never used: only the Re-Up has SUBC lines */
     gui_get("textbox")->te->keep = 1; gui_get("choice_window")->te->keep = 1;
 #ifdef __PSP__
     sd_icon_load(argc > 0 && argv[0] && strstr(argv[0], "EBOOT") ? argv[0] : "EBOOT.PBP");
@@ -2743,11 +2844,13 @@ int main(int argc, char **argv) {
             if (strcmp(S.label, lab)) { logf_("JUMPTEST FAIL %s: did not load\n", lab); bad++; continue; }
             char kind[16], nxt[64]; snprintf(kind, sizeof kind, "%s", S.next_kind); snprintf(nxt, sizeof nxt, "%s", S.next);
             char expect[64]; expect[0] = 0;
+            if (!strcmp(kind, "alt")) { next_target(nxt, sizeof nxt, 0); snprintf(kind, sizeof kind, "jump"); }
+            if (!strcmp(kind, "screen")) { char *c = strchr(nxt, ','); memmove(nxt, c ? c + 1 : nxt, strlen(c ? c + 1 : nxt) + 1); snprintf(kind, sizeof kind, "jump"); }
             start_scene_at(lab, S.length > 0.3f ? S.length - 0.3f : 0);
             double t0 = now_s(); int pressed_choice = 0;
             while (now_s() - t0 < 4) {
                 input_poll(); memset(pressed, 0, sizeof pressed);
-                if (menu_open && nopts > 0 && !pressed_choice && now_s() - menu_t0 > 0.3) { snprintf(expect, sizeof expect, "%s", opts[0].target); pressed[B_OK] = 1; pressed_choice = 1; }
+                if (menu_open && nopts > 0 && !pressed_choice && now_s() - menu_t0 > 0.5) { snprintf(expect, sizeof expect, "%s", opts[0].target); pressed[B_OK] = 1; pressed_choice = 1; }
                 if (state == ST_GAME) game_frame(); else break;
                 SDL_RenderPresent(ren);
                 if (state == ST_GAME && strcmp(S.label, lab)) break;
