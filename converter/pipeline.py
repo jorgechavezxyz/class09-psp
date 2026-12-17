@@ -112,16 +112,23 @@ def make_icons(game, media, prof):
     """XMB icon (144x80) and background (480x272) from the title screen art and logo."""
     from PIL import Image, ImageEnhance, ImageFilter
     media.mkdir(parents=True, exist_ok=True)
-    bg = Image.open(game / "gui" / "main_menu.png").convert("RGB")
-    logo = Image.open(game / prof["logo"]).convert("RGBA")
+    src = Image.open(game / prof["xmb_bg"])
+    if "A" in src.getbands():  # the Re-Up's menu_bg.png: opaque, but stored with alpha
+        bg = Image.new("RGB", src.size)
+        bg.paste(src.convert("RGB"), mask=src.getchannel("A"))
+    else:
+        bg = src.convert("RGB")
     # background: whole title art, a touch darker so XMB text stays readable
     pic = bg.resize((480, 272), Image.LANCZOS)
     ImageEnhance.Brightness(pic).enhance(0.85).save(media / "PIC1.PNG", optimize=True)
     # icon: the art's right part with the logo big on it
-    icon = bg.crop((bg.width - bg.height * 144 // 80, 0, bg.width, bg.height)).resize((144, 80), Image.LANCZOS)
-    lg = logo.copy()
-    lg.thumbnail((118, 70), Image.LANCZOS)
-    icon.paste(lg, ((144 - lg.width) // 2, (80 - lg.height) // 2), lg)
+    if prof["icon_crop"]:
+        icon = bg.crop(prof["icon_crop"]).resize((144, 80), Image.LANCZOS)
+    else:
+        icon = bg.crop((bg.width - bg.height * 144 // 80, 0, bg.width, bg.height)).resize((144, 80), Image.LANCZOS)
+        lg = Image.open(game / prof["logo"]).convert("RGBA")
+        lg.thumbnail((118, 70), Image.LANCZOS)
+        icon.paste(lg, ((144 - lg.width) // 2, (80 - lg.height) // 2), lg)
     icon.filter(ImageFilter.UnsharpMask(1.0, 60, 1)).save(media / "ICON0.PNG", optimize=True)
 
 
@@ -167,7 +174,7 @@ def package(assets, media, dest, log, prof):
             f.unlink()
     log(f"Packed {n} timelines and textures into data.pak")
     profiles.write_game_txt(dest / "game.txt", prof)  # the player's identity: save data name, title, menu layout
-    profiles.write_sfo(media / "PARAM.SFO", prof["title"])
+    profiles.write_sfo(media / "PARAM.SFO", prof["title"], prof["disc_id"])
     write_pbp(dest / "EBOOT.PBP", media / "PARAM.SFO", media / "ICON0.PNG", media / "PIC1.PNG", PAYLOAD / "DATA.PSP")
     log(f"Wrote {keep} files and EBOOT.PBP")
 
