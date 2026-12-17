@@ -17,23 +17,29 @@ from pathlib import Path
 #   markers    byte strings found only in this game's script.rpyc (all must be present)
 #   required   files a usable copy must have, relative to its game/ folder
 #   logo       title-screen logo used for the XMB icon
+#   xmb_bg     title-screen art for the XMB background and icon (the Re-Up also ships the first game's main_menu.png)
+#   icon_crop  part of xmb_bg for the icon (1920x1080 coordinates, 144:80); with it, no logo is pasted on (the art
+#              has the logo painted in)
+#   disc_id    PARAM.SFO DISC_ID: emulators key save states and per-game settings on it, so each game has its own
 COMMON_REQUIRED = ["script.rpyc", "screens.rpyc", "images", "audio", "gui/main_menu.png", "opening.webm",
                    "handwriting2.ttf", "FUTURA.TTF"]
 PROFILES = [
     {   # checked first: its markers are absent from the first game
         "key": "reup", "id": "CLASSOF09RU", "title": "Class of ’09: The Re-Up", "short": "Class of '09: The Re-Up",
-        "install": 600_000_000,
+        "install": 300_000_000,
         "markers": [b"search_engine_screen", b"jump_start_label"],
         "required": COMMON_REQUIRED + ["gui/ClassOf09logo.png", "gui/menu 2/menu_bg.png", "gui/menu 2/hover_bar.png",
                                        "HELVETICA_LT_NARROW.TTF"],
-        "logo": "gui/ClassOf09logo.png",
+        "logo": "gui/ClassOf09logo.png", "xmb_bg": "gui/menu 2/menu_bg.png", "icon_crop": (984, 130, 1920, 650),
+        "disc_id": "CLS09RU01",
     },
     {
         "key": "c09", "id": "CLASSOF09", "title": "Class of ’09", "short": "Class of '09",
         "install": 260_000_000,
         "markers": [],
         "required": COMMON_REQUIRED + ["gui/ClassOf09logo.png"],
-        "logo": "gui/ClassOf09logo.png",
+        "logo": "gui/ClassOf09logo.png", "xmb_bg": "gui/main_menu.png", "icon_crop": None,
+        "disc_id": "UCJS10041",
     },
 ]
 BY_KEY = {p["key"]: p for p in PROFILES}
@@ -65,13 +71,13 @@ def detect(game):
 
 
 # ---------------------------------------------------------------- PARAM.SFO
-def write_sfo(path, title):
+def write_sfo(path, title, disc_id="UCJS10041"):
     """PARAM.SFO for the player's EBOOT: the keys and order pspsdk's mksfoex writes (MEMSIZE first, then the rest
     sorted), with the given title. MEMSIZE 2 asks for the PSP-2000+ extended RAM (ignored on a PSP-1000)."""
     t = title.encode("utf-8")
     entries = [  # key, format (0x204 utf-8 text, 0x404 u32), value, field size
         ("APP_VER", 0x204, b"", 4), ("BOOTABLE", 0x404, 1, 4), ("CATEGORY", 0x204, b"MG", 4),
-        ("DISC_ID", 0x204, b"UCJS10041", 12), ("DISC_VERSION", 0x204, b"1.00", 8), ("MEMSIZE", 0x404, 2, 4),
+        ("DISC_ID", 0x204, disc_id.encode("ascii"), 12), ("DISC_VERSION", 0x204, b"1.00", 8), ("MEMSIZE", 0x404, 2, 4),
         ("PARENTAL_LEVEL", 0x404, 1, 4), ("PSP_SYSTEM_VER", 0x204, b"1.00", 8), ("REGION", 0x404, 32768, 4),
         ("TITLE", 0x204, t, max(16, (len(t) + 1 + 3) // 4 * 4)),
     ]
