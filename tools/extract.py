@@ -46,6 +46,28 @@ def warn(msg):
     problems.append(msg)
 
 
+def webm_duration(path):
+    """Seconds, from the WebM header (Segment Info: TimecodeScale 2AD7B1, Duration 4489 as a float); None if absent."""
+    import struct
+    try:
+        with open(path, "rb") as f:
+            b = f.read(1 << 16)
+    except OSError:
+        return None
+    scale = 1_000_000
+    k = b.find(b"\x2a\xd7\xb1")
+    if k >= 0 and b[k + 3] & 0x80:
+        n = b[k + 3] & 0x7F
+        scale = int.from_bytes(b[k + 4:k + 4 + n], "big")
+    k = b.find(b"\x44\x89")
+    while k >= 0:
+        if b[k + 2] in (0x84, 0x88):
+            n = b[k + 2] & 0x7F
+            return struct.unpack(">f" if n == 4 else ">d", b[k + 3:k + 3 + n])[0] * scale / 1e9
+        k = b.find(b"\x44\x89", k + 1)
+    return None
+
+
 def screen_jump(name):
     """The label a `call screen` leaves for: the Jump("...") in that screen (screens.rpy decompiled beside script.rpy)."""
     p = SCRIPT.parent / "screens.rpy"
@@ -595,6 +617,23 @@ def convert():
                 sc.next = ("alt", f"{m.group(1)},{m.group(2)}")
                 i += 1
                 continue
+            # the Re-Up's endings: `$ renpy.movie_cutscene("cs0074.webm")` plays a movie full screen and waits for it
+            # (the splash screen's are the player's own splash)
+            m = re.match(r"""renpy\.movie_cutscene\(\s*["']([^"']+)["']\s*\)$""", code)
+            if m and sc.label != "splashscreen":
+                mv = m.group(1)
+                dur = webm_duration(GAME / mv)
+                if dur is None:
+                    warn(f"{sc.label}: movie {mv} missing or without a duration")
+                else:
+                    name = f"cutscene {mv}"
+                    imgs.setdefault(name, {"movie": mv, "once": True})
+                    do_show(sc, name, "screens", [], transforms, imgs, sc.t)  # over everything, as Ren'Py plays it
+                    sc.events.append((sc.t, "movie", mv))
+                    sc.t += dur
+                    do_hide(sc, name, "screens", sc.t)
+                i += 1
+                continue
             m = re.match(r"csbox\s*=\s*(True|False)$", code)
             if m:
                 sc.cs = m.group(1) == "True"
@@ -691,7 +730,7 @@ def write_tl(sc, imgs, path):
         if "solid" in spec:
             a = "SOLID:" + spec["solid"]
         elif "movie" in spec:
-            a = "MOVIE:" + spec["movie"]
+            a = ("MOVIE1:" if spec.get("once") else "MOVIE:") + spec["movie"]  # MOVIE1: plays once, MOVIE: loops
         else:
             a = spec.get("file", "MISSING")
         out.append(f"IMG {ids[n]} {a.replace(' ', '%20')} {int(spec.get('flip', False))}")

@@ -154,17 +154,29 @@ def conv_gui(rel, name, manifest):
     """Full-screen overlays are cropped to their visible box; the manifest keeps the offset (480x270 screen px)."""
     dst = OUT / "gui" / f"{name}.png"
     im = Image.open(find_src(rel)).convert("RGBA")
+    if name == "logo" and PROFILE == "reup":
+        # the Re-Up's pause menu shows its 5500x3000 logo (wide transparent margins) at size (700, 395): stretched
+        # whole, so it is converted at that size and not cropped (the first game's 580x395 has no margins)
+        im = im.resize((round(700 * SCALE), round(395 * SCALE)), Image.LANCZOS)
     w, h = max(1, round(im.width * SCALE)), max(1, round(im.height * SCALE))
+    if name == "logo" and PROFILE == "reup":
+        w, h = im.width, im.height
     im = im.resize((w, h), Image.LANCZOS)
     box = im.getbbox() or (0, 0, 1, 1)
+    if name == "logo" and PROFILE == "reup":
+        box = (0, 0, w, h)
     if rel.endswith(("main_menu.png", "menu_bg.png")) or "game_menu" in rel or name == "hover_bar":
         box = (0, 0, w, h)
     im = im.crop(box)
     if name == "choice_window":
         im = widen_lcd(im)
+    shown = im.width, im.height  # the manifest keeps the size it is drawn at
+    if im.width > 512 or im.height > 512:  # PSP texture limit; the player stretches the texture to the manifest size
+        f = 512 / max(im.width, im.height)
+        im = im.resize((round(im.width * f), round(im.height * f)), Image.LANCZOS)
     dst.parent.mkdir(parents=True, exist_ok=True)
     im.save(dst, optimize=True)
-    manifest.append(f"{name} {box[0]} {box[1]} {im.width} {im.height}")
+    manifest.append(f"{name} {box[0]} {box[1]} {shown[0]} {shown[1]}")
 
 
 GUI_ITEMS = [
@@ -455,7 +467,7 @@ def main(labels=None):
     for label in labels:
         for line in (TL / f"{label}.tl").read_text(encoding="utf-8").splitlines():
             f = line.split(" ")
-            if f[0] == "IMG" and not f[2].startswith(("SOLID:", "MOVIE:")):
+            if f[0] == "IMG" and not f[2].startswith(("SOLID:", "MOVIE:", "MOVIE1:")):
                 imgs.add(f[2].replace("%20", " "))
             elif f[0] == "SCENE" and f[2] != "-":
                 vos.add(f[2])
