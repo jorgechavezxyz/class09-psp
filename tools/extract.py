@@ -751,7 +751,7 @@ def write_tl(sc, imgs, path):
         out.append(f"EVT {fmt(t)} {kind} {arg}")
     kind, tgt = sc.next or ("return", None)
     out.append(f"NEXT {kind} {tgt or '-'}")
-    path.write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
+    path.write_bytes(("\n".join(out) + "\n").encode("utf-8"))
 
 
 def successors(sc, menus):
@@ -831,13 +831,13 @@ def main(quiet=False):
         "characters": chars,
         "images_used": {n: imgs.get(n) for n in used_imgs},
     }
-    (OUT / "story.json").write_text(json.dumps(story, indent=1), encoding="utf-8", newline="\n")
+    (OUT / "story.json").write_bytes((json.dumps(story, indent=1)).encode("utf-8"))
     # runtime-friendly menu file: MENU <id> / OPT <target> | <text>
     ml = []
     for mid, m in menus.items():
         ml.append(f"MENU {mid}")
         ml += [f"OPT {o['target']} | {o['text'].replace(chr(10), chr(92) + 'n')}" for o in m["options"]]
-    (OUT / "tl" / "menus.txt").write_text("\n".join(ml) + "\n", encoding="utf-8", newline="\n")
+    (OUT / "tl" / "menus.txt").write_bytes(("\n".join(ml) + "\n").encode("utf-8"))
     dedup = sorted(set(problems))
     rep = [
         f"labels: {len(order)}  menus: {len(menus)}  endings: {len(endings)}  subtitles: {sum(len(s.subs) for s in scenes.values())}",
@@ -845,7 +845,7 @@ def main(quiet=False):
         f"reachable from start: {len(reach)}  unreachable: {unreachable}",
         f"problems ({len(dedup)}):",
     ] + ["  " + p for p in dedup]
-    (OUT / "report.txt").write_text("\n".join(rep) + "\n", encoding="utf-8", newline="\n")
+    (OUT / "report.txt").write_bytes(("\n".join(rep) + "\n").encode("utf-8"))
     if not quiet:
         print("\n".join(rep[:4]))
         for p in dedup[:40]:

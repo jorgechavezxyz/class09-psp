@@ -106,7 +106,8 @@ def load_crops():
 def save_crops():
     f = OUT / "images" / "crop.txt"
     # path  visible-box x y w h  full w h   (all in 480x270-scale px; the texture itself may be smaller)
-    f.write_text("".join(k + " " + " ".join(map(str, v)) + "\n" for k, v in sorted(CROPS.items()) if not k.startswith("gui/")))
+    # bytes: LF and UTF-8 on every OS (write_text would give CRLF in the ANSI code page on Windows)
+    f.write_bytes("".join(k + " " + " ".join(map(str, v)) + "\n" for k, v in sorted(CROPS.items()) if not k.startswith("gui/")).encode("utf-8"))
 
 
 def _mp3_info(src):
@@ -498,7 +499,7 @@ def main(labels=None):
     conv_buttons(manifest)
     if PROFILE == "reup":
         conv_laptop(manifest)
-    (OUT / "gui" / "gui.txt").write_text("\n".join(manifest) + "\n", encoding="utf-8", newline="\n")
+    (OUT / "gui" / "gui.txt").write_bytes(("\n".join(manifest) + "\n").encode("utf-8"))
     for n in SFX + ["menu_piano"]:
         conv_audio(f"audio/{n}.mp3")
     tick(10, "Menus and buttons")

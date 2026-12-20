@@ -84,7 +84,13 @@ static void dev_init(void) {
 }
 #endif
 
+/* the audio thread (a music file that fails to reopen) and the preload thread log too: on the PSP every line closes
+ * and reopens the file, so two threads at once, or a line while sleep has the log closed, would use a freed FILE */
+static SDL_mutex *log_mx; /* created in main before any other thread starts */
+static void log_lock(void) { if (log_mx) SDL_LockMutex(log_mx); }
+static void log_unlock(void) { if (log_mx) SDL_UnlockMutex(log_mx); }
 static void logf_(const char *fmt, ...) {
+    log_lock();
     va_list ap; va_start(ap, fmt);
     vfprintf(g_log ? g_log : stderr, fmt, ap);
     va_end(ap);
@@ -96,9 +102,12 @@ static void logf_(const char *fmt, ...) {
         fclose(g_log); dev_sync(); g_log = fopen("player.log", "a");
 #endif
     }
+    log_unlock();
 }
 #ifdef __PSP__
 static volatile int pw_req, pw_ack, pw_resumed, pw_timeout; /* PSP sleep handshake, see power_cb */
+static int wake_card_ms; /* how long the card took to come back after the last wake (logged) */
+static int wake_pause; /* woke from sleep mid-scene: open the pause menu instead of carrying on mid-line */
 #endif
 static void die(const char *fmt, ...) __attribute__((noreturn));
 static int script_state(void); static int script_sel(void);
@@ -410,6 +419,34 @@ static void stream_seek(Stream *s, double secs) {
     s->has_carry = 0;
 }
 
+#ifdef __PSP__
+/* sleep: file handles on the card do not survive it. Every open music/voice/ambience file is closed at its current
+ * sample before the console sleeps and reopened there after wake (retrying while the card comes back), instead of
+ * waiting for a failed read: a reopen tried before the card is back stopped that sound for the rest of the scene. */
+static off_t park_pos[NS]; static int park_on[NS];
+static void streams_park(void) { /* the audio device is closed: no callback is running */
+    for (int i = 0; i < NS; i++) {
+        Stream *s = &st[i]; park_on[i] = 0;
+        if (!s->mh || !s->path[0] || !(s->active || s->pending)) continue;
+        park_pos[i] = mpg123_tell(s->mh); park_on[i] = 1;
+        mpg123_close(s->mh);
+    }
+}
+static int streams_unpark(void) { /* returns how many sounds came back; logs any that did not */
+    int n = 0;
+    for (int i = 0; i < NS; i++) {
+        if (!park_on[i]) continue;
+        Stream *s = &st[i]; park_on[i] = 0;
+        int loop = s->loop, act = s->active, pend = s->pending; float g = s->gain, tg = s->target, sp = s->step;
+        int ok = -1;
+        for (int k = 0; k < 10 && (ok = stream_open(s, s->path, loop)) != 0; k++) sceKernelDelayThread(100000);
+        if (ok != 0) { s->active = s->pending = 0; logf_("wake: %s did not reopen\n", s->path); continue; }
+        if (park_pos[i] > 0) mpg123_seek(s->mh, park_pos[i], SEEK_SET);
+        s->active = act; s->pending = pend; s->gain = g; s->target = tg; s->step = sp; n++;
+    }
+    return n;
+}
+#endif
 static void audio_cb(void *ud, Uint8 *stream, int len);
 static int audio_open(void) {
     SDL_AudioSpec want = {0}, have;
@@ -866,7 +903,8 @@ static void *hw_owner; /* the Video holding the hardware stream, closed before e
  * resume the main loop reloads the decoder and the cutscene continues from its GOP. */
 static int power_cb(int unk, int arg, void *common) {
     (void)unk; (void)common;
-    if (arg & PSP_POWER_CB_SUSPENDING) {
+    /* STANDBY: the power switch held to switch the console off: park and autosave the same way (no resume follows) */
+    if ((arg & (PSP_POWER_CB_SUSPENDING | PSP_POWER_CB_STANDBY)) && !pw_req) {
         pw_resumed = 0; pw_ack = 0; pw_req = 1;
         for (int i = 0; i < 300 && !pw_ack; i++) sceKernelDelayThread(10000); /* scene loads take up to ~0.8 s */
         pw_timeout = !pw_ack;
@@ -975,22 +1013,31 @@ static void power_poll(void) {
     pak_close(); /* reopened on the first read after wake */
     SDL_CloseAudioDevice(audio_dev); /* the audio thread and its hardware channel do not survive sleep: rebuilt on wake */
     audio_dev = 0;
+    streams_park();
     sceGeDrawSync(0);
     sceDisplayWaitVblankStart();
     logf_("sleep: decoder parked%s, audio closed\n", vd ? " (cutscene playing)" : "");
-    if (g_log) { fclose(g_log); g_log = NULL; }
+    log_lock(); if (g_log) { fclose(g_log); g_log = NULL; } log_unlock();
     dev_sync();
     pw_ack = 1;
     while (!pw_resumed) sceKernelDelayThread(20000);
     pw_req = 0;
     sceKernelDelayThread(200000); /* let the memory stick come back before touching files */
+    { /* and wait (up to 3 s more) until it really reads: a slow card made the first texture, sound and video reads
+         after wake fail */
+        int tries = 0;
+        for (; tries < 30; tries++) { FILE *f = fopen("player.log", "rb"); if (f) { fclose(f); break; } sceKernelDelayThread(100000); }
+        wake_card_ms = tries * 100;
+    }
     pf_pause = 0; if (pf_sem) SDL_SemPost(pf_sem);
-    g_log = fopen("player.log", "a");
-    logf_("wake%s\n", pw_timeout ? " (sleep came before the decoder was parked)" : "");
+    log_lock(); g_log = fopen("player.log", "a"); log_unlock();
+    logf_("wake%s, card ready after %d ms\n", pw_timeout ? " (sleep came before the decoder was parked)" : "", 200 + wake_card_ms);
+    int ns = streams_unpark(); /* before the audio thread starts reading them */
     int ar = -1;
     for (int i = 0; i < 10 && (ar = audio_open()) != 0; i++) sceKernelDelayThread(100000);
-    logf_("wake: audio reopened %s\n", ar == 0 ? "ok" : SDL_GetError());
+    logf_("wake: audio reopened %s, %d sound(s) back at their position\n", ar == 0 ? "ok" : SDL_GetError(), ns);
     wake_trace = 90;
+    wake_pause = 1; /* game_frame opens the pause menu if a scene is playing */
     if (vd && vd->hw) {
         int r = avc_resume(vd->hw, (int)vd->next);
         if (r < 0) vd->ended = 1; else vd->next = r; /* video_update decodes forward to the clock's frame */
@@ -1000,10 +1047,20 @@ static void power_poll(void) {
 static void video_update(Video *vd, double vt) {
     if (!vd->open || vd->ended) return;
     long target = (long)(vt * vd->fps);
+    /* a looping background far behind its clock (after sleep or a long stall): jump instead of decoding every
+       missed frame. Callers pass time minus t_start, so moving t_start moves their clock too. */
+    if (vd->loop && target - vd->next > (long)(2 * vd->fps)) {
+        vd->t_start += (double)(target - vd->next) / vd->fps;
+        target = vd->next;
+    }
 #ifdef __PSP__
     if (vd->hw) {
         int got_any = 0, guard = 0; const uint32_t *fr = NULL;
-        while (vd->next <= target && guard++ < 600) {
+        /* at most ~100 ms of decoding per displayed frame (a video that falls behind catches up over the next frames
+           instead of freezing the screen for seconds), and none once sleep is requested: the power callback waits
+           only 3 s for the decoder to be parked, and sleeping with it set up crashes the console */
+        double dl = now_s() + 0.1;
+        while (vd->next <= target && guard++ < 600 && !pw_req && !(got_any && now_s() > dl)) {
             int r = avc_next(vd->hw, vd->hwbuf, &fr); /* frames depend on each other: late frames are decoded, just not shown */
             if (r <= 0) {
                 double rw0 = now_s();
@@ -1034,7 +1091,12 @@ static void video_update(Video *vd, double vt) {
 #endif
     plm_frame_t *fr = NULL;
     int guard = 0;
-    while (vd->next <= target && guard++ < 600) {
+#ifdef __PSP__
+    double dl = now_s() + 0.1; /* as above */
+    while (vd->next <= target && guard++ < 600 && !pw_req && !(fr && now_s() > dl)) {
+#else
+    while (vd->next <= target && guard++ < 600) { /* desktop --shots jumps straight to a time: decode all of it */
+#endif
         plm_frame_t *f = plm_video_decode(vd->v);
         if (!f) {
             /* a file that yields nothing right after a rewind is dead (e.g. its handle died across PSP sleep): end it
@@ -1202,7 +1264,11 @@ static int scene_load(const char *label) {
             int id; Obj o = {0};
             if (sscanf(line, "OBJ %d %d %d %d %f %f", &id, &o.img, &o.layer, &o.z, &o.t_show, &o.t_hide) != 6 || id < 0 || id >= 8192 ||
                 o.img < 0 || o.img >= MAXIMG || o.layer < 0 || o.layer > 1) { bad++; continue; }
-            while (id >= cap_obj) { cap_obj = cap_obj ? cap_obj * 2 : 64; S.obj = realloc(S.obj, cap_obj * sizeof(Obj)); }
+            if (id >= cap_obj) { /* out of memory: skip the object rather than write through NULL */
+                int nc = cap_obj ? cap_obj : 64; while (id >= nc) nc *= 2;
+                Obj *no = realloc(S.obj, nc * sizeof(Obj)); if (!no) { bad++; continue; }
+                S.obj = no; cap_obj = nc;
+            }
             if (id >= S.nobj) { memset(S.obj + S.nobj, 0, (id + 1 - S.nobj) * sizeof(Obj)); S.nobj = id + 1; } /* gaps: hidden */
             for (int pi = 0; pi < NPROP; pi++) free(S.obj[id].k[pi]); /* a repeated id replaces the old object */
             S.obj[id] = o;
@@ -1210,12 +1276,21 @@ static int scene_load(const char *label) {
             int id; char pn[16]; Key k;
             if (sscanf(line, "KEY %d %15s %f %f %c", &id, pn, &k.t, &k.v, &k.interp) != 5 || id < 0 || id >= S.nobj) { bad++; continue; }
             for (int pi = 0; pi < NPROP; pi++) if (!strcmp(pn, PROPN[pi])) {
-                Obj *o = &S.obj[id];
-                o->k[pi] = realloc(o->k[pi], (o->nk[pi] + 1) * sizeof(Key));
+                Obj *o = &S.obj[id]; int nk = o->nk[pi];
+                /* capacity doubles at 1, 2, 4, 8...: one realloc per key (5000+ in a Re-Up scene) fragmented the heap */
+                if (!(nk & (nk - 1))) {
+                    Key *nkp = realloc(o->k[pi], (size_t)(nk ? nk * 2 : 1) * sizeof(Key));
+                    if (!nkp) { bad++; break; }
+                    o->k[pi] = nkp;
+                }
                 o->k[pi][o->nk[pi]++] = k;
             }
         } else if (!strcmp(kw, "SUB") || !strcmp(kw, "SUBC")) {
-            if (S.nsub >= cap_sub) { cap_sub = cap_sub ? cap_sub * 2 : 32; S.sub = realloc(S.sub, cap_sub * sizeof(Sub)); }
+            if (S.nsub >= cap_sub) {
+                int nc = cap_sub ? cap_sub * 2 : 32; Sub *ns = realloc(S.sub, nc * sizeof(Sub));
+                if (!ns) { bad++; continue; }
+                S.sub = ns; cap_sub = nc;
+            }
             Sub *s = &S.sub[S.nsub];
             if (sscanf(line + strlen(kw), " %f %f %47s", &s->t0, &s->t1, s->who) != 3) { bad++; continue; }
             s->cs = kw[3] == 'C';
@@ -1224,6 +1299,7 @@ static int scene_load(const char *label) {
             for (char *c = s->who; *c; c++) if (*c == '_') *c = ' ';
             const char *bar = strstr(line, " | ");
             s->text = strdup(bar ? bar + 3 : "");
+            if (!s->text) { S.nsub--; bad++; continue; }
             for (char *c = s->text; (c = strstr(c, "\\n")); ) { *c = '\n'; memmove(c + 1, c + 2, strlen(c + 2) + 1); }
         } else if (!strcmp(kw, "AMB") && S.namb < 16) {
             Amb *a = &S.amb[S.namb]; char op[8];
@@ -1239,6 +1315,7 @@ static int scene_load(const char *label) {
     if (bad) logf_("timeline %s: %d damaged line(s) skipped (reinstall the game files if this persists)\n", label, bad);
     if (!S.label[0] || S.length < 0) { logf_("timeline %s: no SCENE line\n", label); return -1; }
     S.order = malloc(sizeof(int) * (S.nobj ? S.nobj : 1));
+    if (!S.order) { logf_("timeline %s: out of memory%s\n", label, heap_note()); return -1; }
     for (int i = 0; i < S.nobj; i++) S.order[i] = i;
     qsort(S.order, S.nobj, sizeof(int), order_layer_z);
     tex_trim(TEX_BUDGET);
@@ -1410,13 +1487,18 @@ static int save_file(const char *path, const char *data, int len) {
     return r;
 }
 static void persist_save(void) {
-    char b[1024]; int n;
+    /* ~500 bytes today (a 256-digit "seen" line, up to NEND_MAX "end" lines): sized with room, and every append
+       is bounded, so a longer file can never run past the buffer; sd_complete rejects a file cut short */
+    char b[2048]; int n;
+#define PS_APPEND(...) do { if (n < (int)sizeof b) { int k_ = snprintf(b + n, sizeof b - n, __VA_ARGS__); n = k_ < 0 ? n : n + k_; } } while (0)
     n = snprintf(b, sizeof b, "stamp %ld\nvol %d %d\ntip %d\nnew %d\ntsize %d\nbox %d\nmark %d\n", (long)time(NULL), (int)(vol_scene * 100 + .5f), (int)(vol_ui * 100 + .5f), seen_tip, new_ending, text_size, box_alpha, mark_seen);
-    if (reup) n += snprintf(b + n, sizeof b - n, "startalt %d\n", start_alt);
-    for (int i = 0; i < nseen; i++) n += snprintf(b + n, sizeof b - n, "end %s\n", seen_endings[i]); /* 15 x 20 bytes at most */
-    n += snprintf(b + n, sizeof b - n, "seen ");
-    for (int i = 0; i < NSEEN_BITS / 8; i++) n += snprintf(b + n, sizeof b - n, "%02x", seen_scene[i]);
-    n += snprintf(b + n, sizeof b - n, "\n");
+    if (reup) PS_APPEND("startalt %d\n", start_alt);
+    for (int i = 0; i < nseen; i++) PS_APPEND("end %s\n", seen_endings[i]);
+    PS_APPEND("seen ");
+    for (int i = 0; i < NSEEN_BITS / 8; i++) PS_APPEND("%02x", seen_scene[i]);
+    PS_APPEND("\n");
+#undef PS_APPEND
+    if (n >= (int)sizeof b) { logf_("persist.txt too long, not written\n"); return; } /* keep the last good file */
     save_file("persist.txt", b, n);
 }
 static void persist_load(void) {
@@ -1609,7 +1691,11 @@ static void sd_pump(void) {
             if (sd_p.base.result < 0) {
                 if (!sd_fails) logf_("savedata: write failed %08x\n", sd_p.base.result);
                 sd_dirty = ++sd_fails < 3; /* then wait for the next save (safe_commit sets sd_dirty) */
-            } else sd_fails = 0;
+            } else {
+                static int logged; /* the first copy of a run, and the first after a failure */
+                if (!logged || sd_fails) logf_("savedata: copied %d bytes\n", (int)sd_p.dataSize);
+                logged = 1; sd_fails = 0;
+            }
             sd_last = now_s();
         }
         return;
@@ -1656,7 +1742,10 @@ static void sd_restore(void) {
     logf_("savedata: restored %d file(s)%s\n", restored, newer_local ? ", local copy newer" : "");
 }
 static void sd_finish(void) { sd_wait(3); }
+/* a copy to system save data is running or due (not one waiting out failed retries) */
+static int sd_pending(void) { return sd_busy || (sd_dirty && !sd_fails); }
 #else
+static int sd_pending(void) { return 0; }
 static void sd_note(const char *path, const char *data, int len) { (void)path; (void)data; (void)len; }
 static void sd_pump(void) { sd_dirty = 0; }
 static void sd_flush(double secs) { (void)secs; }
@@ -1914,9 +2003,9 @@ static void draw_choice(void) {
 static void draw_laptop(void) {
     gui_draw("laptop_shell", 0, 0, 1);
     gui_draw("laptop_screen", 0, 0, 1);
-    static double lit_at; static int lit;
+    static double lit_at, opened; static int lit;
     double since = now_s() - menu_t0;
-    if (since < 0.05) lit = 0;
+    if (opened != menu_t0) { opened = menu_t0; lit = 0; } /* just opened (a time check missed slow first frames) */
     if (since > 0.4 && !lit) { lit = 1; lit_at = now_s(); sfx("MainMenuRollover"); }
     if (lit) gui_draw("laptop_hover", 0, 0, now_s() - lit_at < 0.15 ? (float)((now_s() - lit_at) / 0.15) : 1);
     gui_draw("laptop_overlay", 0, 0, 1);
@@ -2053,6 +2142,12 @@ static void game_frame(void) {
     if (pressed[B_L] && can_pause() && blog_n && !menu_open) {
         game_paused = 1; sfx("MainMenuRollover"); set_state(ST_BACKLOG); return;
     }
+#ifdef __PSP__
+    if (wake_pause) { /* back from sleep: the voice line would carry on while the player is still picking the PSP up */
+        wake_pause = 0;
+        if (can_pause() && !menu_open) { game_paused = 1; pause_return_state = ST_GAME; set_state(ST_PAUSE); return; }
+    }
+#endif
     if (pressed[B_START] && can_pause()) {
         game_paused = 1; pause_return_state = ST_GAME;
         float tp; char d[96]; save_point(t, &tp, d, sizeof d);
@@ -2499,10 +2594,15 @@ static Video nm_vid;
 static Video mm_vid; static int mm_vid_failed; static double mm_vid_t0;
 static void mm_video_close(void) { if (mm_vid.open) video_close(&mm_vid); }
 static void reup_menu_bg(void) {
-    if (!mm_vid.open && !mm_vid_failed) {
-        if (video_open(&mm_vid, "bg_living.webm", 1) != 0) mm_vid_failed = 1; else mm_vid_t0 = now_s();
+    /* the save data copy (sd_pump) waits while the hardware decoder is in use, and this video would hold it for as long
+       as the title is up: let a pending copy finish first (about a second), showing the video's first frame */
+    if (!mm_vid.open && !mm_vid_failed && !sd_pending()) {
+        if (video_open(&mm_vid, "bg_living.webm", 1) != 0) mm_vid_failed = 1;
+        else { mm_vid_t0 = now_s(); logf_("title video started\n"); }
     }
-    if (mm_vid.open) { video_update(&mm_vid, now_s() - mm_vid_t0); if (mm_vid.has_frame) { video_draw_full(&mm_vid, 1); return; } }
+    /* video_update keeps loop time relative to t_start (it adds one loop's length on each rewind): without
+       subtracting it, every frame after the first loop tried to decode the gap again (up to 600 frames) */
+    if (mm_vid.open) { video_update(&mm_vid, now_s() - mm_vid_t0 - mm_vid.t_start); if (mm_vid.has_frame) { video_draw_full(&mm_vid, 1); return; } }
     gui_draw("main_menu", 0, 0, 1);
 }
 /* hovered: the hover bar slides in from the left under the button (from_left: xalign -1 -> x in 0.14 s, back in
@@ -2725,6 +2825,7 @@ int main(int argc, char **argv) {
     snprintf(g_assets, sizeof g_assets, ".");
     dev_init();
     g_log = fopen("player.log", "w");
+    log_mx = SDL_CreateMutex();
     logf_("start (%s)\n", g_dev);
     { /* heap size: the biggest block malloc can hand out before anything is loaded (about 21 MB on a PSP-1000) */
         size_t lo = 0, hi = 64u << 20;
@@ -2780,7 +2881,14 @@ int main(int argc, char **argv) {
     font_load(&f_ui, "ui"); font_load(&f_small, "ui_small"); font_load(&f_text, "texting"); font_load(&f_joy, "joystix");
     if (reup) { font_load(&f_cs_s[0], "cs"); font_load(&f_cs_s[1], "cs_1"); font_load(&f_cs_s[2], "cs_2"); }
     else f_cs_s[0] = f_cs_s[1] = f_cs_s[2] = f_dlg_s[0]; /* never used: only the Re-Up has SUBC lines */
-    gui_get("textbox")->te->keep = 1; gui_get("choice_window")->te->keep = 1;
+    { /* the say and choice boxes stay loaded; without them no scene can be shown, so say what is missing */
+        const char *keep[] = {"textbox", "choice_window"};
+        for (int i = 0; i < 2; i++) {
+            Gui *g = gui_get(keep[i]);
+            if (!g || !g->te) die("gui/%s.c9t is missing or damaged: copy the game files to the memory stick again\n", keep[i]);
+            g->te->keep = 1;
+        }
+    }
 #ifdef __PSP__
     sd_icon_load(argc > 0 && argv[0] && strstr(argv[0], "EBOOT") ? argv[0] : "EBOOT.PBP");
 #endif
@@ -2836,13 +2944,27 @@ int main(int argc, char **argv) {
 #ifndef __PSP__
     if (jumptest) {
         /* every scene from just before its end, through the real game_frame: does it land where its NEXT says? */
+        /* the labels: every tl/<label>.tl in data.pak (converter 1.1+) and any loose files */
+        static char labs[1024][64]; int nlab = 0;
+        for (int i = 0; i < npak && nlab < 1024; i++) {
+            size_t n = strlen(pak[i].name);
+            if (!strncmp(pak[i].name, "tl/", 3) && n > 6 && !strcmp(pak[i].name + n - 3, ".tl"))
+                snprintf(labs[nlab++], 64, "%.*s", (int)(n - 6), pak[i].name + 3);
+        }
         DIR *d; struct dirent *de; char p[512]; snprintf(p, sizeof p, "%s/tl", g_assets);
+        if ((d = opendir(p))) {
+            while ((de = readdir(d)) && nlab < 1024) {
+                size_t n = strlen(de->d_name);
+                if (n < 4 || strcmp(de->d_name + n - 3, ".tl")) continue;
+                int dup = 0; for (int k = 0; k < nlab; k++) dup |= !strncmp(labs[k], de->d_name, n - 3) && !labs[k][n - 3];
+                if (!dup) snprintf(labs[nlab++], 64, "%.*s", (int)(n - 3), de->d_name);
+            }
+            closedir(d);
+        }
+        if (!nlab) die("no timelines\n");
         int ok = 0, bad = 0;
-        if (!(d = opendir(p))) die("no tl dir\n");
-        while ((de = readdir(d))) {
-            char lab[64]; size_t n = strlen(de->d_name);
-            if (n < 4 || strcmp(de->d_name + n - 3, ".tl")) continue;
-            snprintf(lab, sizeof lab, "%.*s", (int)(n - 3), de->d_name);
+        for (int li = 0; li < nlab; li++) {
+            char lab[64]; snprintf(lab, sizeof lab, "%s", labs[li]);
             set_state(ST_GAME); start_scene_at(lab, 0);
             if (strcmp(S.label, lab)) { logf_("JUMPTEST FAIL %s: did not load\n", lab); bad++; continue; }
             char kind[16], nxt[64]; snprintf(kind, sizeof kind, "%s", S.next_kind); snprintf(nxt, sizeof nxt, "%s", S.next);
@@ -2862,7 +2984,6 @@ int main(int argc, char **argv) {
             int good = want ? (state == ST_GAME && !strcmp(S.label, want)) : state == ST_MAIN;
             if (good) ok++; else { bad++; logf_("JUMPTEST FAIL %s (%s %s): ended in state %d scene '%s'\n", lab, kind, nxt, state, S.label); }
         }
-        closedir(d);
         logf_("JUMPTEST DONE %d ok, %d failed\n", ok, bad);
         SDL_Quit(); return bad != 0;
     }
@@ -2873,6 +2994,7 @@ int main(int argc, char **argv) {
     while (!quit_req && state != ST_QUIT) {
 #ifdef __PSP__
         power_poll();
+        if (wake_pause && state != ST_GAME) wake_pause = 0; /* woke outside a scene: nothing to pause */
         { /* keep the screen lit while a scene plays on its own, as UMD video does: long voiced lines need no button
              presses, and the PSP dimmed (then slept) mid-scene. Only then: on choices, menus and pause the console's
              own backlight and sleep timers count as usual. */
